@@ -1400,6 +1400,69 @@ static ssize_t mmi_charging_enable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(mmi_charging_enable);
 
+#define DEVICE_EXTRAS_VOTER "DEVICE_EXTRAS"
+#define DEVICE_EXTRAS_PAUSE (-1)
+
+static DEFINE_MUTEX(device_extras_charge_lock);
+
+static ssize_t device_extras_charge_limit_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct oplus_configfs_device *chip = dev_get_drvdata(dev);
+	int limit;
+
+	mutex_lock(&device_extras_charge_lock);
+	if (!is_chg_disable_votable_available(chip) ||
+	    !is_cool_down_votable_available(chip)) {
+		limit = -EAGAIN;
+		goto out;
+	}
+
+	if (get_client_vote(chip->chg_disable_votable, DEVICE_EXTRAS_VOTER) > 0)
+		limit = sysfs_emit(buf, "%d\n", DEVICE_EXTRAS_PAUSE);
+	else
+		limit = sysfs_emit(buf, "%d\n", max(0,
+			get_client_vote(chip->cool_down_votable, DEVICE_EXTRAS_VOTER)));
+out:
+	mutex_unlock(&device_extras_charge_lock);
+	return limit;
+}
+
+static ssize_t device_extras_charge_limit_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct oplus_configfs_device *chip = dev_get_drvdata(dev);
+	int limit, ret;
+
+	ret = kstrtoint(buf, 10, &limit);
+	if (ret)
+		return ret;
+	if (limit < DEVICE_EXTRAS_PAUSE || limit > 3)
+		return -EINVAL;
+
+	mutex_lock(&device_extras_charge_lock);
+	if (!is_chg_disable_votable_available(chip) ||
+	    !is_cool_down_votable_available(chip)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	/* Keep the current limit while paused; update it before resuming. */
+	if (limit != DEVICE_EXTRAS_PAUSE) {
+		ret = vote(chip->cool_down_votable, DEVICE_EXTRAS_VOTER,
+			   limit > 0, limit, false);
+		if (ret < 0)
+			goto out;
+	}
+
+	ret = vote(chip->chg_disable_votable, DEVICE_EXTRAS_VOTER,
+		   limit == DEVICE_EXTRAS_PAUSE, 0, false);
+out:
+	mutex_unlock(&device_extras_charge_lock);
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(device_extras_charge_limit);
+
 static ssize_t battery_notify_code_store(struct device *dev,
 				       struct device_attribute *attr,
 				       const char *buf, size_t count)
@@ -2802,6 +2865,7 @@ static struct device_attribute *oplus_battery_attributes[] = {
 #endif
 	&dev_attr_fast_charge,
 	&dev_attr_mmi_charging_enable,
+	&dev_attr_device_extras_charge_limit,
 	&dev_attr_battery_notify_code,
 #ifdef CONFIG_OPLUS_SHIP_MODE_SUPPORT
 	&dev_attr_ship_mode,

@@ -168,6 +168,8 @@ struct kgsl_pwrctrl {
 	u32 cur_ab;
 	/** @sysfs_thermal_req - PM QoS maximum frequency request from user (via sysfs) */
 	struct dev_pm_qos_request sysfs_thermal_req;
+	/** @app_thermal_req - Independent maximum frequency request for app thermal limiting */
+	struct dev_pm_qos_request app_thermal_req;
 	/** @time_in_pwrlevel: Each pwrlevel active duration in usec */
 	u64 time_in_pwrlevel[KGSL_MAX_PWRLEVELS];
 	/** @last_stat_updated: The last time stats were updated */

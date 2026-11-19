@@ -516,6 +516,40 @@ static ssize_t max_gpuclk_show(struct device *dev,
 		device->pwrctrl.pwrlevels[pwr->thermal_pwrlevel].gpu_freq);
 }
 
+static ssize_t app_thermal_max_freq_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct dev_pm_qos_request *req = &device->pwrctrl.app_thermal_req;
+	s32 limit;
+
+	if (!dev_pm_qos_request_active(req))
+		return -ENODEV;
+
+	limit = READ_ONCE(req->data.freq.pnode.prio);
+	return sysfs_emit(buf, "%llu\n", limit == PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE ?
+			0ULL : (u64)limit * 1000);
+}
+
+static ssize_t app_thermal_max_freq_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct dev_pm_qos_request *req = &device->pwrctrl.app_thermal_req;
+	u32 freq;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &freq);
+	if (ret)
+		return ret;
+	if (!dev_pm_qos_request_active(req))
+		return -ENODEV;
+
+	ret = dev_pm_qos_update_request(req, freq ?
+			DIV_ROUND_UP_ULL(freq, 1000) : PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+	return ret < 0 ? ret : count;
+}
+
 static ssize_t gpuclk_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t count)
@@ -1084,6 +1118,7 @@ static ssize_t pwrscale_show(struct device *dev,
 static DEVICE_ATTR_RO(temp);
 static DEVICE_ATTR_RW(gpuclk);
 static DEVICE_ATTR_RW(max_gpuclk);
+static DEVICE_ATTR_RW(app_thermal_max_freq);
 static DEVICE_ATTR_RW(idle_timer);
 static DEVICE_ATTR_RW(minbw_timer);
 static DEVICE_ATTR_RO(gpubusy);
@@ -1111,6 +1146,7 @@ static DEVICE_ATTR_RW(pwrscale);
 static const struct attribute *pwrctrl_attr_list[] = {
 	&dev_attr_gpuclk.attr,
 	&dev_attr_max_gpuclk.attr,
+	&dev_attr_app_thermal_max_freq.attr,
 	&dev_attr_idle_timer.attr,
 	&dev_attr_minbw_timer.attr,
 	&dev_attr_gpubusy.attr,
@@ -1705,6 +1741,11 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		return result;
 	}
 
+	result = dev_pm_qos_add_request(&pdev->dev, &pwr->app_thermal_req,
+			DEV_PM_QOS_MAX_FREQUENCY, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+	if (result < 0)
+		dev_warn(device->dev, "PM QoS app thermal request failed: %d\n", result);
+
 	pwr->power_flags = 0;
 
 	pm_runtime_enable(&pdev->dev);
@@ -1718,6 +1759,8 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 
 	pwr->power_flags = 0;
 
+	if (dev_pm_qos_request_active(&pwr->app_thermal_req))
+		dev_pm_qos_remove_request(&pwr->app_thermal_req);
 	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
 		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
 
