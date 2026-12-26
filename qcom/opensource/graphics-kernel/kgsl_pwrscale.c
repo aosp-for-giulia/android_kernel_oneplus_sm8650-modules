@@ -662,25 +662,35 @@ static int thermal_max_notifier_call(struct notifier_block *nb, unsigned long va
 {
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb_max);
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
-	u32 max_freq = val * 1000;
+	u64 max_freq = val >= PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE || val > U64_MAX / 1000 ?
+			U64_MAX : (u64)val * 1000;
 	int level;
 
-	if (!device->pwrscale.devfreq_enabled)
+	if (!device->pwrscale.devfreq_enabled || !pwr->num_pwrlevels)
 		return NOTIFY_DONE;
 
-	for (level = pwr->num_pwrlevels - 1; level >= 0; level--) {
-		/* get nearest power level with a maximum delta of 5MHz */
-		if (abs(pwr->pwrlevels[level].gpu_freq - max_freq) < 5000000)
-			break;
+	if (max_freq >= pwr->pwrlevels[0].gpu_freq) {
+		level = 0;
+	} else {
+		for (level = pwr->num_pwrlevels - 1; level >= 0; level--) {
+			/* get nearest power level with a maximum delta of 5MHz */
+			if (abs((s64)pwr->pwrlevels[level].gpu_freq - (s64)max_freq) < 5000000)
+				break;
+		}
+
+		/* Clear or clamp to the highest power level at or below max_freq if off-step. */
+		if (level < 0) {
+			for (level = 0; level < pwr->num_pwrlevels - 1; level++) {
+				if (pwr->pwrlevels[level].gpu_freq <= max_freq)
+					break;
+			}
+		}
 	}
-
-	if (level < 0)
-		return NOTIFY_DONE;
 
 	if (level == pwr->thermal_pwrlevel)
 		return NOTIFY_OK;
 
-	trace_kgsl_thermal_constraint(max_freq);
+	trace_kgsl_thermal_constraint(pwr->pwrlevels[level].gpu_freq);
 	pwr->thermal_pwrlevel = level;
 
 	mutex_lock(&device->mutex);
