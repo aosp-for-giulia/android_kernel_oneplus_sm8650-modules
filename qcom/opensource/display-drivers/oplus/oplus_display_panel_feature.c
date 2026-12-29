@@ -577,9 +577,12 @@ static int oplus_panel_set_display_brightness(struct dsi_panel *panel,
 	struct mipi_dsi_msg msg;
 	ssize_t err;
 
+	if (!dsi || !dsi->host)
+		return -ENODEV;
+	if (!dsi->host->ops || !dsi->host->ops->transfer)
+		return -ENOSYS;
+
 	if (!oplus_panel_use_async_backlight(panel))
-		return mipi_dsi_dcs_set_display_brightness(dsi, brightness);
-	if (!dsi || !dsi->host || !dsi->host->ops || !dsi->host->ops->transfer)
 		return mipi_dsi_dcs_set_display_brightness(dsi, brightness);
 
 	tx[0] = MIPI_DCS_SET_DISPLAY_BRIGHTNESS;
