@@ -126,6 +126,7 @@ struct oplus_ofp_params {
 	unsigned int aod_light_mode;					/* aod brightness setting, 0:50nit, 1:10nit */
 	bool ultra_low_power_aod_state;					/* indicates whether panel is ultra low power aod state or not */
 	bool demura_reset_after_hbm_off;				/* indicates whether the current hbm status sends demura */
+	bool ultra_low_power_aod_override;
 	unsigned int ultra_low_power_aod_mode;			/* indicates whether ultra low power aod mode needs to be entered or not */
 	unsigned int longrui_aod_config;				/*
 													 bit(0):normal to aod can be supported by panel

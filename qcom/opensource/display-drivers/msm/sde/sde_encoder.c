@@ -2387,6 +2387,18 @@ void sde_encoder_control_idle_pc(struct drm_encoder *drm_enc, bool enable)
 	SDE_EVT32(sde_enc->idle_pc_enabled);
 }
 
+/* Use the existing cancellable clock-collapse timer. A short gap during
+ * a gesture must not trigger a DSI floor change between active frames.
+ */
+static unsigned int sde_encoder_idle_duration(struct sde_encoder_virt *sde_enc)
+{
+#ifdef OPLUS_FEATURE_DISPLAY_ADFR
+	if (sde_encoder_is_primary_display(&sde_enc->base) && oplus_adfr_ltpo_enabled())
+		return IDLE_POWERCOLLAPSE_IN_EARLY_WAKEUP;
+#endif
+	return IDLE_POWERCOLLAPSE_DURATION;
+}
+
 static void _sde_encoder_rc_restart_delayed(struct sde_encoder_virt *sde_enc,
 	u32 sw_event)
 {
@@ -2394,7 +2406,7 @@ static void _sde_encoder_rc_restart_delayed(struct sde_encoder_virt *sde_enc,
 	struct msm_drm_private *priv;
 	unsigned int lp, idle_pc_duration, frame_time_ms, fps;
 	struct msm_drm_thread *disp_thread;
-	unsigned int min_duration = IDLE_POWERCOLLAPSE_DURATION;
+	unsigned int min_duration = sde_encoder_idle_duration(sde_enc);
 	unsigned int max_duration = IDLE_POWERCOLLAPSE_IN_EARLY_WAKEUP;
 
 	/* return early if called from esd thread */
@@ -2798,11 +2810,10 @@ static int _sde_encoder_rc_early_wakeup(struct drm_encoder *drm_enc,
 		}
 
 		if (!sde_crtc_frame_pending(sde_enc->crtc)) {
+			idle_pc_duration = sde_encoder_idle_duration(sde_enc);
 			kthread_mod_delayed_work(&disp_thread->worker,
 					&sde_enc->delayed_off_work,
-					msecs_to_jiffies(
-					IDLE_POWERCOLLAPSE_DURATION));
-			idle_pc_duration = IDLE_POWERCOLLAPSE_DURATION;
+					msecs_to_jiffies(idle_pc_duration));
 		}
 
 	} else if (sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE) {
@@ -4948,6 +4959,22 @@ static void sde_encoder_esd_trigger_work_handler(struct kthread_work *work)
 			SDE_ENC_RC_EVENT_KICKOFF);
 }
 
+/* Only the input workers may send a panel wake command. Other callers
+ * of resource_control can already hold the display or panel mutex.
+ */
+static void sde_encoder_input_wake(struct sde_encoder_virt *sde_enc)
+{
+	if (sde_encoder_resource_control(&sde_enc->base, SDE_ENC_RC_EVENT_EARLY_WAKEUP))
+		return;
+
+#ifdef OPLUS_FEATURE_DISPLAY_ADFR
+	if (sde_encoder_is_primary_display(&sde_enc->base) &&
+			READ_ONCE(sde_enc->rc_state) == SDE_ENC_RC_STATE_ON &&
+			oplus_adfr_ltpo_enabled())
+		oplus_adfr_ltpo_wake(sde_enc);
+#endif
+}
+
 static void sde_encoder_input_event_work_handler(struct kthread_work *work)
 {
 	struct sde_encoder_virt *sde_enc = container_of(work,
@@ -4963,8 +4990,7 @@ static void sde_encoder_input_event_work_handler(struct kthread_work *work)
 		return;
 	}
 
-	sde_encoder_resource_control(&sde_enc->base,
-			SDE_ENC_RC_EVENT_EARLY_WAKEUP);
+	sde_encoder_input_wake(sde_enc);
 }
 
 static void sde_encoder_early_wakeup_work_handler(struct kthread_work *work)
@@ -4985,8 +5011,7 @@ static void sde_encoder_early_wakeup_work_handler(struct kthread_work *work)
 	}
 
 	SDE_ATRACE_BEGIN("encoder_early_wakeup");
-	sde_encoder_resource_control(&sde_enc->base,
-			SDE_ENC_RC_EVENT_EARLY_WAKEUP);
+	sde_encoder_input_wake(sde_enc);
 	SDE_ATRACE_END("encoder_early_wakeup");
 	sde_vm_unlock(sde_kms);
 }

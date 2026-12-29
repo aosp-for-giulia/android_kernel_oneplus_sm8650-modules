@@ -148,6 +148,9 @@ struct oplus_adfr_params {
 	unsigned int auto_mode;							/* a value used to control auto/manual frame rate mode */
 	bool auto_mode_updated;							/* indicates whether auto mode is updated or not */
 	bool need_filter_auto_on_cmd;					/* indicates whether auto on cmds need to be filtered if auto off cmds have been sent within one frame or not */
+	unsigned int sa_brightness_thresholds[3];
+	unsigned int ltpo_mode;
+	bool sa_min_fps_override;
 	unsigned int sa_min_fps;						/* the minimum self-refresh rate when no image would be sent to ddic in sa mode */
 	bool sa_min_fps_updated;						/* indicates whether sa min fps is updated or not */
 	bool skip_min_fps_setting;						/* indicates whether min fps setting should be skipped or not */
@@ -339,6 +342,13 @@ ssize_t oplus_display_get_high_precision_rscc(struct kobject *obj,
 	struct kobj_attribute *attr, char *buf);
 ssize_t oplus_adfr_set_min_fps_attr(struct kobject *obj,
 	struct kobj_attribute *attr, const char *buf, size_t count);
+bool oplus_adfr_ltpo_enabled(void);
+void oplus_adfr_ltpo_wake(void *sde_encoder_virt);
+ssize_t oplus_adfr_get_ltpo_mode(struct kobject *obj,
+		struct kobj_attribute *attr, char *buf);
+ssize_t oplus_adfr_set_ltpo_mode(struct kobject *obj,
+		struct kobj_attribute *attr, const char *buf, size_t count);
+
 ssize_t oplus_adfr_get_min_fps_attr(struct kobject *obj,
 	struct kobj_attribute *attr, char *buf);
 

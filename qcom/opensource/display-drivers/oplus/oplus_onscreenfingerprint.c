@@ -3763,10 +3763,26 @@ int oplus_ofp_aod_off_handle(void *dsi_display)
 	return rc;
 }
 
+/* AOSP can enter doze without publishing the vendor AOD layer property. */
+static bool oplus_ofp_ltpo_aod(struct dsi_display *display,
+		struct oplus_ofp_params *params, u64 layers)
+{
+#ifdef OPLUS_FEATURE_DISPLAY_ADFR
+	return !strcmp(display->display_type, "primary") &&
+		oplus_adfr_ltpo_enabled() && !READ_ONCE(params->ultra_low_power_aod_override) &&
+		params->doze_active && !params->fp_press && !params->aod_unlocking &&
+		!(layers & (OPLUS_OFP_PROPERTY_ICON_LAYER | OPLUS_OFP_PROPERTY_FINGERPRESS_LAYER |
+			OPLUS_OFP_PROPERTY_DIM_LAYER));
+#else
+	return false;
+#endif
+}
+
 int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 {
 	int rc = 0;
 	bool need_aod_state = false;
+	bool aod_ready;
 	unsigned int refresh_rate = 0;
 	struct dsi_display *display = dsi_display;
 	struct sde_connector *c_conn = NULL;
@@ -3872,6 +3888,7 @@ int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 				}
 
 				rc = dsi_panel_set_lp1(display->panel);
+				aod_ready = !rc;
 				if (rc) {
 					OFP_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmds, rc=%d\n", display->name, rc);
 				}
@@ -3888,6 +3905,7 @@ int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 
 				rc = dsi_panel_set_lp2(display->panel);
 				if (rc) {
+					aod_ready = false;
 					OFP_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmds, rc=%d\n", display->name, rc);
 				}
 
@@ -3896,6 +3914,17 @@ int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 					if (rc) {
 						OFP_ERR("[%s] failed to send DSI_CMD_AOD_LOW_LIGHT_MODE cmds, rc=%d\n", display->name, rc);
 					}
+				}
+
+				/* There may be no more kickoffs after the doze transition. */
+				if (aod_ready && !rc && oplus_ofp_ultra_low_power_aod_is_enabled() &&
+						!oplus_ofp_video_mode_aod_fod_is_enabled() &&
+						!oplus_ofp_get_hbm_state() &&
+						!p_oplus_ofp_params->ultra_low_power_aod_state &&
+						oplus_ofp_ltpo_aod(display, p_oplus_ofp_params,
+							p_oplus_ofp_params->hbm_enable)) {
+					if (oplus_ofp_display_cmd_set(display, DSI_CMD_ULTRA_LOW_POWER_AOD_ON))
+						OFP_ERR("failed to enter LTPO low power AOD\n");
 				}
 
 				if (p_oplus_ofp_params->need_to_wait_data_before_aod_on) {
@@ -4695,9 +4724,10 @@ int oplus_ofp_ultra_low_power_aod_update(void *sde_encoder_virt)
 
 	hbm_enable = sde_connector_get_property(c_conn->base.state, CONNECTOR_PROP_HBM_ENABLE);
 
-	if (!(hbm_enable & OPLUS_OFP_PROPERTY_ICON_LAYER)
-		&& (hbm_enable & OPLUS_OFP_PROPERTY_AOD_LAYER)
-			&& p_oplus_ofp_params->ultra_low_power_aod_mode) {
+	if (oplus_ofp_ltpo_aod(display, p_oplus_ofp_params, hbm_enable) ||
+			(!(hbm_enable & OPLUS_OFP_PROPERTY_ICON_LAYER) &&
+			 (hbm_enable & OPLUS_OFP_PROPERTY_AOD_LAYER) &&
+			 p_oplus_ofp_params->ultra_low_power_aod_mode)) {
 		/* when icon layer disappear, enable ultra low power aod immediately */
 		if (!p_oplus_ofp_params->ultra_low_power_aod_state) {
 			OFP_INFO("update ultra low power aod on\n");
@@ -5497,6 +5527,7 @@ int oplus_ofp_set_ultra_low_power_aod_mode(void *buf)
 		OFP_ERR("Invalid params\n");
 		return -EINVAL;
 	}
+	WRITE_ONCE(p_oplus_ofp_params->ultra_low_power_aod_override, true);
 	p_oplus_ofp_params->ultra_low_power_aod_mode = (*ultra_low_power_aod_mode);
 	OFP_INFO("ultra_low_power_aod_mode:%u\n", p_oplus_ofp_params->ultra_low_power_aod_mode);
 	OPLUS_OFP_TRACE_INT("oplus_ofp_ultra_low_power_aod_mode", p_oplus_ofp_params->ultra_low_power_aod_mode);
@@ -5579,7 +5610,9 @@ ssize_t oplus_ofp_set_ultra_low_power_aod_mode_attr(struct kobject *obj,
 		return count;
 	}
 
-	sscanf(buf, "%u", &ultra_low_power_aod_mode);
+	if (kstrtouint(buf, 10, &ultra_low_power_aod_mode))
+		return -EINVAL;
+	WRITE_ONCE(p_oplus_ofp_params->ultra_low_power_aod_override, true);
 	p_oplus_ofp_params->ultra_low_power_aod_mode = ultra_low_power_aod_mode;
 	OFP_INFO("ultra_low_power_aod_mode:%u\n", p_oplus_ofp_params->ultra_low_power_aod_mode);
 	OPLUS_OFP_TRACE_INT("oplus_ofp_ultra_low_power_aod_mode", p_oplus_ofp_params->ultra_low_power_aod_mode);

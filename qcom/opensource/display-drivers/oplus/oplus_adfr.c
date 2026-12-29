@@ -7,12 +7,14 @@
 ** Author : Display
 ***************************************************************/
 
+#include <linux/miscdevice.h>
 #include "oplus_adfr.h"
 #include "oplus_display_panel_common.h"
 #include "oplus_display_high_frequency_pwm.h"
 #include "dsi_display.h"
 #include "sde_trace.h"
 #include "sde_encoder_phys.h"
+#include "sde_crtc.h"
 
 #ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
 #include "oplus_onscreenfingerprint.h"
@@ -67,6 +69,12 @@
 #define OPLUS_ADFR_HIGH_PRECISION_OA_VALUE(value)            ((value)&0X000007FF)
 
 #define to_sde_encoder_phys_cmd(x)                           container_of(x, struct sde_encoder_phys_cmd, base)
+
+enum oplus_ltpo_mode {
+	OPLUS_LTPO_OFF = 0,
+	OPLUS_LTPO_ADAPTIVE,
+	OPLUS_LTPO_ALL_BRIGHTNESS,
+};
 
 /* -------------------- parameters -------------------- */
 /* log level config */
@@ -211,6 +219,9 @@ int oplus_adfr_init(void *dsi_panel)
 	}
 
 	if (oplus_adfr_is_supported(p_oplus_adfr_params)) {
+		unsigned int *levels = p_oplus_adfr_params->sa_brightness_thresholds;
+		const size_t count = ARRAY_SIZE(p_oplus_adfr_params->sa_brightness_thresholds);
+
 		if (oplus_adfr_vsync_switch_is_enabled(p_oplus_adfr_params)
 				&& (oplus_adfr_get_vsync_switch_mode(p_oplus_adfr_params) == OPLUS_ADFR_MUX_VSYNC_SWITCH)) {
 			/* oplus,adfr-mux-vsync-switch-gpio */
@@ -228,6 +239,12 @@ int oplus_adfr_init(void *dsi_panel)
 				}
 			}
 		}
+
+		/* Optional fallback for compositors without Oplus SA votes. */
+		if (utils->read_u32_array(utils->data, "oplus,adfr-sa-brightness-thresholds",
+				levels, count) ||
+				!levels[0] || levels[0] >= levels[1] || levels[1] >= levels[2])
+			levels[0] = 0;
 
 		/* oplus,adfr-test-te-gpio */
 		p_oplus_adfr_params->test_te.gpio = utils->get_named_gpio(utils->data, "oplus,adfr-test-te-gpio", 0);
@@ -927,13 +944,14 @@ static int oplus_adfr_display_cmd_set(void *dsi_display, enum dsi_cmd_set_type t
 			display->name, cmd_set_prop_map[type], rc);
 	}
 
-	/* disable the clk vote for CMD mode panels */
+	/* Preserve command failures so the next transition can retry. */
 	if (display->config.panel_mode == DSI_OP_CMD_MODE) {
-		rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+		int clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
-		if (rc) {
-			ADFR_ERR("[%s] failed to disable DSI clocks, rc=%d\n", display->name, rc);
-		}
+		if (clk_rc)
+			ADFR_ERR("[%s] failed to disable DSI clocks, rc=%d\n", display->name, clk_rc);
+		if (!rc)
+			rc = clk_rc;
 	}
 
 error:
@@ -1082,6 +1100,10 @@ int oplus_adfr_property_update(void *sde_connector, void *sde_connector_state, i
 					handled |= BIT(3);
 				}
 			}
+
+			/* Accepted userspace votes own this timing until the next reset. */
+			if (prop_val & (OPLUS_ADFR_AUTO_MODE_MAGIC | OPLUS_ADFR_SA_MIN_FPS_MAGIC))
+				p_oplus_adfr_params->sa_min_fps_override = true;
 
 			if (prop_val & OPLUS_ADFR_FAKEFRAME_MAGIC) {
 				if (OPLUS_ADFR_FAKEFRAME_VALUE(prop_val) != p_oplus_adfr_params->fakeframe) {
@@ -1823,6 +1845,9 @@ int oplus_adfr_status_reset(void *dsi_panel)
 			ADFR_ERR("failed to update fakeframe status, rc=%d\n", rc);
 		}
 
+		if (p_oplus_adfr_params->sa_brightness_thresholds[0])
+			p_oplus_adfr_params->idle_mode = OPLUS_ADFR_IDLE_OFF;
+		p_oplus_adfr_params->sa_min_fps_override = false;
 		p_oplus_adfr_params->sa_min_fps = refresh_rate;
 		p_oplus_adfr_params->sa_min_fps_updated = false;
 		if (oplus_adfr_high_precision_sa_mode_is_enabled(p_oplus_adfr_params)) {
@@ -3236,6 +3261,7 @@ static int oplus_adfr_idle_mode_min_fps_delay(void *sde_encoder_phys_cmd)
 	s64 delay = 0;
 	s64 us_per_frame = 0;
 	ktime_t last_te_timestamp = 0;
+	unsigned long flags;
 	struct sde_encoder_phys_cmd *cmd_enc = sde_encoder_phys_cmd;
 	struct sde_encoder_phys_cmd_te_timestamp *te_timestamp = NULL;
 
@@ -3250,8 +3276,13 @@ static int oplus_adfr_idle_mode_min_fps_delay(void *sde_encoder_phys_cmd)
 
 	/* for tp vysnc shift issue */
 	us_per_frame = 1000000 / 60;
-	te_timestamp = list_last_entry(&cmd_enc->te_timestamp_list, struct sde_encoder_phys_cmd_te_timestamp, list);
-	last_te_timestamp = te_timestamp->timestamp;
+	spin_lock_irqsave(cmd_enc->base.enc_spinlock, flags);
+	if (!list_empty(&cmd_enc->te_timestamp_list)) {
+		te_timestamp = list_last_entry(&cmd_enc->te_timestamp_list,
+				struct sde_encoder_phys_cmd_te_timestamp, list);
+		last_te_timestamp = te_timestamp->timestamp;
+	}
+	spin_unlock_irqrestore(cmd_enc->base.enc_spinlock, flags);
 
 	delay = (us_per_frame >> 1) - (ktime_to_us(ktime_sub(ktime_get(), last_te_timestamp)) % us_per_frame);
 	ADFR_DEBUG("time interval since the last rd_ptr is %lu\n", ktime_to_us(ktime_sub(ktime_get(), last_te_timestamp)));
@@ -3267,6 +3298,71 @@ static int oplus_adfr_idle_mode_min_fps_delay(void *sde_encoder_phys_cmd)
 
 	ADFR_DEBUG("end\n");
 
+	return 0;
+}
+
+/* The AA577 panel steps down on its own once the encoder stops submitting
+ * frames. Keep the current Android timing as the floor for every active
+ * frame, including the first frame after idle.
+ */
+static unsigned int aa577_idle_floor(struct oplus_adfr_params *params,
+		unsigned int brightness, unsigned int refresh_rate)
+{
+	const unsigned int *levels = params->sa_brightness_thresholds;
+	unsigned int mode = READ_ONCE(params->ltpo_mode);
+
+	if (mode == OPLUS_LTPO_OFF || !brightness)
+		return refresh_rate;
+	if (mode == OPLUS_LTPO_ALL_BRIGHTNESS || brightness >= levels[2])
+		return 1;
+	if (brightness >= levels[1])
+		return 10;
+	if (brightness >= levels[0])
+		return 30;
+	return refresh_rate;
+}
+
+/* Serialize the existing SDE input, idle and kickoff paths. */
+static DEFINE_MUTEX(aa577_idle_lock);
+
+void oplus_adfr_ltpo_wake(void *sde_encoder_virt)
+{
+	struct oplus_adfr_params *params = &g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY];
+
+	if (READ_ONCE(params->idle_mode) == OPLUS_ADFR_IDLE_ON &&
+			!READ_ONCE(params->sa_min_fps_override))
+		oplus_adfr_idle_mode_handle(sde_encoder_virt, false);
+}
+
+static int aa577_set_idle(struct dsi_display *display, struct sde_encoder_phys_cmd *cmd_enc,
+		struct oplus_adfr_params *params, bool enter_idle)
+{
+	struct dsi_panel *panel = display->panel;
+	unsigned int rate = panel->cur_mode->timing.refresh_rate;
+	unsigned int floor = enter_idle ?
+		aa577_idle_floor(params, READ_ONCE(panel->bl_config.brightness), rate) : rate;
+	unsigned int previous = params->idle_mode;
+	int rc;
+
+	if (params->sa_min_fps == floor)
+		return 0;
+
+	/* Preserve the panel's 60 Hz touch synchronization requirement. */
+	if (rate == 60)
+		oplus_adfr_idle_mode_min_fps_delay(cmd_enc);
+
+	/* min_fps_check permits sub-TE floors only in idle mode. */
+	params->idle_mode = floor < rate ? OPLUS_ADFR_IDLE_ON : OPLUS_ADFR_IDLE_OFF;
+	panel->cur_mode->priv_info->oplus_adfr_idle_min_fps_log = true;
+	rc = oplus_adfr_min_fps_update(display, floor);
+	if (rc) {
+		params->idle_mode = previous;
+		return rc;
+	}
+
+	params->sa_min_fps = floor;
+	OPLUS_ADFR_TRACE_INT("oplus_adfr_idle_mode", params->idle_mode);
+	OPLUS_ADFR_TRACE_INT("oplus_adfr_sa_min_fps", floor);
 	return 0;
 }
 
@@ -3379,6 +3475,24 @@ int oplus_adfr_idle_mode_handle(void *sde_encoder_virt, bool enter_idle)
 		return 0;
 	}
 #endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
+
+	if (p_oplus_adfr_params->sa_brightness_thresholds[0] &&
+			!p_oplus_adfr_params->sa_min_fps_override &&
+			p_oplus_adfr_params->auto_mode == OPLUS_ADFR_AUTO_OFF &&
+			display->panel->power_mode == SDE_MODE_DPMS_ON &&
+			(display->panel->cur_mode->timing.h_skew == STANDARD_ADFR ||
+			 display->panel->cur_mode->timing.h_skew == STANDARD_MFR)) {
+		struct drm_crtc *crtc = READ_ONCE(sde_enc->crtc);
+
+		mutex_lock(&aa577_idle_lock);
+		/* A kickoff may already have rescheduled a running idle timer. */
+		if (crtc && !c_conn->panel_dead && (!enter_idle ||
+				(!timer_pending(&sde_enc->delayed_off_work.timer) &&
+				 !sde_crtc_frame_pending(crtc) && !to_sde_crtc(crtc)->kickoff_in_progress)))
+			rc = aa577_set_idle(display, cmd_enc, p_oplus_adfr_params, enter_idle);
+		mutex_unlock(&aa577_idle_lock);
+		return rc;
+	}
 
 	OPLUS_ADFR_TRACE_BEGIN("oplus_adfr_idle_mode_handle");
 
@@ -3738,7 +3852,144 @@ int oplus_adfr_test_te_middle_value(void *dsi_display) {
 	return middle_value;
 }
 
-/* test te detectiton */
+/*
+ * The legacy test_te value includes policy estimates. Give the primary
+ * panel overlay raw CLOCK_MONOTONIC rising edges, newest first, instead.
+ * Opening this read-only device holds a vote on the existing test IRQ.
+ */
+static DEFINE_MUTEX(aa577_te_lock);
+static DEFINE_SPINLOCK(aa577_samples_lock);
+static u64 aa577_edges[32];
+static unsigned int aa577_head;
+static int aa577_irq = -1;
+static unsigned int aa577_readers;
+
+static void aa577_record_edge(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&aa577_samples_lock, flags);
+	aa577_edges[aa577_head] = ktime_get_ns();
+	aa577_head = (aa577_head + 1) % ARRAY_SIZE(aa577_edges);
+	spin_unlock_irqrestore(&aa577_samples_lock, flags);
+}
+
+static ssize_t aa577_te_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	u64 edges[ARRAY_SIZE(aa577_edges)];
+	const size_t n = ARRAY_SIZE(edges);
+	unsigned long flags;
+	unsigned int i;
+
+	if (count < sizeof(edges))
+		return -EINVAL;
+
+	spin_lock_irqsave(&aa577_samples_lock, flags);
+	for (i = 0; i < n; i++)
+		edges[i] = aa577_edges[(aa577_head + n - 1 - i) % n];
+	spin_unlock_irqrestore(&aa577_samples_lock, flags);
+
+	if (copy_to_user(buf, edges, sizeof(edges)))
+		return -EFAULT;
+	return sizeof(edges);
+}
+
+static int aa577_te_open(struct inode *inode, struct file *file)
+{
+	int rc = 0;
+
+	if (file->f_mode & FMODE_WRITE)
+		return -EPERM;
+
+	mutex_lock(&aa577_te_lock);
+	if (aa577_irq < 0) {
+		rc = -ENODEV;
+	} else if (!aa577_readers) {
+		spin_lock_irq(&aa577_samples_lock);
+		memset(aa577_edges, 0, sizeof(aa577_edges));
+		spin_unlock_irq(&aa577_samples_lock);
+		WRITE_ONCE(aa577_readers, 1);
+		if (!g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY].test_te.config)
+			enable_irq(aa577_irq);
+	} else {
+		WRITE_ONCE(aa577_readers, aa577_readers + 1);
+	}
+	mutex_unlock(&aa577_te_lock);
+	return rc;
+}
+
+static int aa577_te_release(struct inode *inode, struct file *file)
+{
+	mutex_lock(&aa577_te_lock);
+	if (aa577_readers == 1 && aa577_irq >= 0 &&
+			!g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY].test_te.config)
+		disable_irq(aa577_irq);
+	WRITE_ONCE(aa577_readers, aa577_readers - 1);
+	mutex_unlock(&aa577_te_lock);
+	return 0;
+}
+
+static const struct file_operations aa577_te_ops = {
+	.owner = THIS_MODULE,
+	.open = aa577_te_open,
+	.read = aa577_te_read,
+	.release = aa577_te_release,
+	.llseek = no_llseek,
+};
+
+static struct miscdevice aa577_te_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "aa577_te",
+	.fops = &aa577_te_ops,
+	.mode = 0400,
+};
+
+static void aa577_te_unregister(void *unused)
+{
+	misc_deregister(&aa577_te_device);
+	mutex_lock(&aa577_te_lock);
+	WRITE_ONCE(aa577_irq, -1);
+	mutex_unlock(&aa577_te_lock);
+}
+
+static void aa577_te_register(struct device *dev, int irq)
+{
+	int rc;
+
+	rc = misc_register(&aa577_te_device);
+	if (!rc) {
+		mutex_lock(&aa577_te_lock);
+		WRITE_ONCE(aa577_irq, irq);
+		if (aa577_readers)
+			enable_irq(irq);
+		mutex_unlock(&aa577_te_lock);
+		rc = devm_add_action_or_reset(dev, aa577_te_unregister, NULL);
+	}
+	if (rc)
+		ADFR_ERR("cannot register AA577 TE monitor: %d\n", rc);
+}
+
+static void oplus_adfr_configure_test_te(struct oplus_adfr_test_te_params *te, unsigned int config)
+{
+	int irq = gpio_to_irq(te->gpio);
+	bool was_enabled;
+
+	if (irq < 0)
+		return;
+
+	mutex_lock(&aa577_te_lock);
+	was_enabled = te->config != OPLUS_ADFR_TEST_TE_DISABLE;
+	WRITE_ONCE(te->config, config);
+	if (was_enabled != !!config && !(irq == aa577_irq && aa577_readers)) {
+		if (config)
+			enable_irq(irq);
+		else
+			disable_irq(irq);
+	}
+	mutex_unlock(&aa577_te_lock);
+}
+
+/* Test TE detection */
 static irqreturn_t oplus_adfr_test_te_irq_handler(int irq, void *data)
 {
 	unsigned int temp_refresh_rate = 0;
@@ -3747,6 +3998,12 @@ static irqreturn_t oplus_adfr_test_te_irq_handler(int irq, void *data)
 	struct dsi_display_mode *mode = NULL;
 	struct sde_connector *c_conn = NULL;
 	struct oplus_adfr_params *p_oplus_adfr_params = NULL;
+
+	if (irq == READ_ONCE(aa577_irq) && READ_ONCE(aa577_readers)) {
+		aa577_record_edge();
+		if (!READ_ONCE(g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY].test_te.config))
+			return IRQ_HANDLED;
+	}
 
 	ADFR_DEBUG("start\n");
 
@@ -3795,6 +4052,8 @@ static irqreturn_t oplus_adfr_test_te_irq_handler(int irq, void *data)
 	if (p_oplus_adfr_params->test_te.config != OPLUS_ADFR_TEST_TE_DISABLE) {
 		/* check the test te interval to calculate refresh rate of ddic */
 		current_timestamp = (u64)ktime_to_ms(ktime_get());
+		if (current_timestamp == p_oplus_adfr_params->test_te.last_timestamp)
+			goto done;
 		temp_refresh_rate = 1000 / (current_timestamp - p_oplus_adfr_params->test_te.last_timestamp);
 
 		/* filtering algorithm */
@@ -3936,6 +4195,7 @@ static irqreturn_t oplus_adfr_test_te_irq_handler(int irq, void *data)
 		p_oplus_adfr_params->test_te.last_timestamp = current_timestamp;
 	}
 
+done:
 	OPLUS_ADFR_TRACE_END("oplus_adfr_test_te_irq_handler");
 
 	ADFR_DEBUG("end\n");
@@ -4003,6 +4263,11 @@ int oplus_adfr_register_test_te_irq(void *dsi_display)
 
 	test_te_irq = gpio_to_irq(p_oplus_adfr_params->test_te.gpio);
 
+	if (test_te_irq < 0) {
+		OPLUS_ADFR_TRACE_END("oplus_adfr_register_test_te_irq");
+		return test_te_irq;
+	}
+
 	/* avoid deferred spurious irqs with disable_irq() */
 	irq_set_status_flags(test_te_irq, IRQ_DISABLE_UNLAZY);
 
@@ -4021,6 +4286,9 @@ int oplus_adfr_register_test_te_irq(void *dsi_display)
 	} else {
 		if (p_oplus_adfr_params->test_te.gpio != display->disp_te_gpio) {
 			disable_irq(test_te_irq);
+			if (!strcmp(display->display_type, "primary") &&
+				p_oplus_adfr_params->sa_brightness_thresholds[0])
+				aa577_te_register(dev, test_te_irq);
 		}
 		ADFR_INFO("register test te irq successfully\n");
 	}
@@ -5926,7 +6194,6 @@ ssize_t oplus_adfr_get_mux_vsync_switch_attr(struct kobject *obj,
 int oplus_adfr_set_test_te(void *buf)
 {
 	unsigned int *test_te_config = buf;
-	unsigned int test_te_irq = 0;
 	struct dsi_display *display = oplus_display_get_current_display();
 	struct oplus_adfr_params *p_oplus_adfr_params = NULL;
 
@@ -5962,18 +6229,8 @@ int oplus_adfr_set_test_te(void *buf)
 
 	OPLUS_ADFR_TRACE_BEGIN("oplus_adfr_set_test_te");
 
-	p_oplus_adfr_params->test_te.config = *test_te_config;
-	ADFR_INFO("oplus_adfr_test_te_config:%u\n", p_oplus_adfr_params->test_te.config);
-	OPLUS_ADFR_TRACE_INT("oplus_adfr_test_te_config", p_oplus_adfr_params->test_te.config);
-
-	test_te_irq = gpio_to_irq(p_oplus_adfr_params->test_te.gpio);
-	if (p_oplus_adfr_params->test_te.config != OPLUS_ADFR_TEST_TE_DISABLE) {
-		enable_irq(test_te_irq);
-		ADFR_INFO("enable test te irq\n");
-	} else {
-		disable_irq(test_te_irq);
-		ADFR_INFO("disable test te irq\n");
-	}
+	oplus_adfr_configure_test_te(&p_oplus_adfr_params->test_te, *test_te_config);
+	OPLUS_ADFR_TRACE_INT("oplus_adfr_test_te_config", *test_te_config);
 
 	OPLUS_ADFR_TRACE_END("oplus_adfr_set_test_te");
 
@@ -6041,7 +6298,6 @@ ssize_t oplus_adfr_set_test_te_attr(struct kobject *obj,
 	struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int test_te_config = OPLUS_ADFR_TEST_TE_DISABLE;
-	unsigned int test_te_irq = 0;
 	struct dsi_display *display = oplus_display_get_current_display();
 	struct oplus_adfr_params *p_oplus_adfr_params = NULL;
 
@@ -6079,18 +6335,8 @@ ssize_t oplus_adfr_set_test_te_attr(struct kobject *obj,
 
 	sscanf(buf, "%u", &test_te_config);
 
-	p_oplus_adfr_params->test_te.config = test_te_config;
-	ADFR_INFO("oplus_adfr_test_te_config:%u\n", p_oplus_adfr_params->test_te.config);
-	OPLUS_ADFR_TRACE_INT("oplus_adfr_test_te_config", p_oplus_adfr_params->test_te.config);
-
-	test_te_irq = gpio_to_irq(p_oplus_adfr_params->test_te.gpio);
-	if (p_oplus_adfr_params->test_te.config != OPLUS_ADFR_TEST_TE_DISABLE) {
-		enable_irq(test_te_irq);
-		ADFR_INFO("enable test te irq\n");
-	} else {
-		disable_irq(test_te_irq);
-		ADFR_INFO("disable test te irq\n");
-	}
+	oplus_adfr_configure_test_te(&p_oplus_adfr_params->test_te, test_te_config);
+	OPLUS_ADFR_TRACE_INT("oplus_adfr_test_te_config", test_te_config);
 
 	OPLUS_ADFR_TRACE_END("oplus_adfr_set_test_te_attr");
 
@@ -6207,6 +6453,40 @@ ssize_t oplus_display_get_high_precision_rscc(struct kobject *obj,
 	return sprintf(buf, "%d\n", priv_info->disable_rsc_solver);
 }
 
+bool oplus_adfr_ltpo_enabled(void)
+{
+	struct oplus_adfr_params *params = &g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY];
+
+	return READ_ONCE(params->ltpo_mode) != OPLUS_LTPO_OFF;
+}
+
+ssize_t oplus_adfr_get_ltpo_mode(struct kobject *obj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct oplus_adfr_params *params = &g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY];
+
+	if (!params->sa_brightness_thresholds[0] || !oplus_adfr_idle_mode_is_enabled(params))
+		return -EOPNOTSUPP;
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(params->ltpo_mode));
+}
+
+ssize_t oplus_adfr_set_ltpo_mode(struct kobject *obj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct oplus_adfr_params *params = &g_oplus_adfr_params[OPLUS_ADFR_PRIMARY_DISPLAY];
+	unsigned int mode;
+
+	if (!params->sa_brightness_thresholds[0] || !oplus_adfr_idle_mode_is_enabled(params))
+		return -EOPNOTSUPP;
+	if (kstrtouint(buf, 10, &mode) || mode > OPLUS_LTPO_ALL_BRIGHTNESS)
+		return -EINVAL;
+
+	/* Apply on the next kickoff or idle entry with the encoder's normal guards. */
+	WRITE_ONCE(params->ltpo_mode, mode);
+	return count;
+}
+
 ssize_t oplus_adfr_set_min_fps_attr(struct kobject *obj,
 	struct kobj_attribute *attr, const char *buf, size_t count)
 {
@@ -6246,6 +6526,7 @@ ssize_t oplus_adfr_set_min_fps_attr(struct kobject *obj,
 
 	h_skew = display->panel->cur_mode->timing.h_skew;
 	if (h_skew == STANDARD_ADFR || h_skew == STANDARD_MFR) {
+		p_oplus_adfr_params->sa_min_fps_override = true;
 		p_oplus_adfr_params->sa_min_fps = minfps;
 		p_oplus_adfr_params->sa_min_fps_updated = true;
 		ADFR_INFO("oplus_adfr_sa_min_fps:%u\n", p_oplus_adfr_params->sa_min_fps);
